@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/vasileknik76/tql"
+	"github.com/vasileknik76/tql/edit"
 )
 
 // Synthetic public fixture: no production configuration or external corpus needed.
@@ -44,5 +45,28 @@ func BenchmarkTOMLWorkerEdits(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func BenchmarkTOMLStructuredApply(b *testing.B) {
+	src := workerEditSource()
+	patch := make(edit.Patch, 0, 120)
+	for i := range 40 {
+		worker := edit.Key("workers").Index(i)
+		patch = append(patch, edit.Set(worker.Key("replicas"), 2))
+		patch = append(patch, edit.Set(worker.Key("size"), "large"))
+		patch = append(patch, edit.Del(worker.Key("command")))
+	}
+	b.ReportAllocs()
+	b.SetBytes(int64(len(src)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		doc, err := tql.Parse(src, "toml")
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := doc.Apply(patch...); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

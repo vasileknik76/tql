@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Batch independent replacements and object-member deletions in structured
+  `Document.Apply` patches, sharing one parse and semantic verification per
+  batch while preserving ordered fallbacks and transaction rollback.
+
 ## v0.5.1
 
 - Reject duplicate YAML tag properties when the value follows on another line,

@@ -3,13 +3,16 @@ package tql_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"math"
+	"math/rand"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/vasileknik76/tql"
 	"github.com/vasileknik76/tql/edit"
+	tomlformat "github.com/vasileknik76/tql/formats/toml"
 )
 
 func TestApplySourcePreservation(t *testing.T) {
@@ -187,4 +190,221 @@ func TestApplySharedAcyclicValuesAndNilContainers(t *testing.T) {
 	assertQuery(t, doc, "array", []any{})
 	assertQuery(t, doc, "null", nil)
 	assertQuery(t, doc, "items", []any{nil, []any{nil}})
+}
+
+func TestApplyTOMLBatchPreservesSourceAndParsesOnce(t *testing.T) {
+	source := "# Deployment config\r\n" +
+		"title   = \"service\" # keep\r\n" +
+		"enabled = true\r\n" +
+		"ratio   = 1.00\r\n" +
+		"ports   = [ 80, 443 ]\r\n" +
+		"\r\n" +
+		"[server] # section\r\n" +
+		"host = 'api.local'\r\n" +
+		"port = 8080 # public\r\n" +
+		"\r\n" +
+		"[server.tls]\r\n" +
+		"enabled = false\r\n" +
+		"min_version = \"1.2\"\r\n" +
+		"\r\n" +
+		"[[workers]]\r\n" +
+		"name = \"alpha\"\r\n" +
+		"threads = 2\r\n" +
+		"\r\n" +
+		"[[workers]]\r\n" +
+		"name = \"beta\"\r\n" +
+		"threads = 4\r\n" +
+		"\r\n" +
+		"[limits]\r\n" +
+		"max_body = 1024 # bytes\r\n" +
+		"retries = 3\r\n" +
+		"obsolete = \"remove me\"\r\n"
+	want := "# Deployment config\r\n" +
+		"title   = \"gateway\" # keep\r\n" +
+		"enabled = true\r\n" +
+		"ratio   = 1.00\r\n" +
+		"ports   = [ 80, 8443 ]\r\n" +
+		"\r\n" +
+		"[server] # section\r\n" +
+		"host = 'api.local'\r\n" +
+		"port = 9090 # public\r\n" +
+		"\r\n" +
+		"[server.tls]\r\n" +
+		"enabled = true\r\n" +
+		"min_version = \"1.2\"\r\n" +
+		"\r\n" +
+		"[[workers]]\r\n" +
+		"name = \"alpha\"\r\n" +
+		"threads = 2\r\n" +
+		"\r\n" +
+		"[[workers]]\r\n" +
+		"name = \"beta\"\r\n" +
+		"threads = 8\r\n" +
+		"\r\n" +
+		"[limits]\r\n" +
+		"max_body = 1024 # bytes\r\n" +
+		"retries = 5\r\n"
+	patch := edit.Patch{
+		edit.Set(edit.Key("title"), "gateway"),
+		edit.Set(edit.Key("ports").Index(1), 8443),
+		edit.Set(edit.Key("server", "port"), 9090),
+		edit.Set(edit.Key("server", "tls", "enabled"), true),
+		edit.Set(edit.Key("workers").Index(1).Key("threads"), 8),
+		edit.Set(edit.Key("limits", "retries"), 5),
+		edit.Del(edit.Key("limits", "obsolete")),
+	}
+	format := &parseCountingFormat{Format: tomlformat.Format{}}
+	doc, err := tql.ParseWith([]byte(source), format)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := format.parses
+	result, err := doc.Apply(patch...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := format.parses - before; got != 1 {
+		t.Fatalf("independent TOML Apply reparsed %d times, want 1", got)
+	}
+	if string(result.Bytes) != want || string(doc.Bytes()) != want {
+		t.Fatalf("bytes = %q; want %q", result.Bytes, want)
+	}
+	seq := document(t, source, "toml")
+	for _, op := range patch {
+		if _, err := seq.Apply(op); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if string(seq.Bytes()) != want || !reflect.DeepEqual(doc.Value(), seq.Value()) {
+		t.Fatalf("batched result differs from sequential: %s", doc.Bytes())
+	}
+	if _, err := tql.Parse(result.Bytes, "toml"); err != nil {
+		t.Fatalf("oracle reparse failed: %v", err)
+	}
+}
+
+func TestApplyTOMLBatchFailureRollsBackAndReportsIndex(t *testing.T) {
+	source := "a = 1\nb = 2\ntime = \"x\"\n"
+	doc := document(t, source, "toml")
+	before := doc.Bytes()
+	_, err := doc.Apply(
+		edit.Set(edit.Key("a"), 10),
+		edit.Set(edit.Key("b"), 20),
+		edit.Set(edit.Key("time"), tql.Temporal("14:00")),
+	)
+	if err == nil || !strings.Contains(err.Error(), "operation 2") {
+		t.Fatalf("got error %v; want operation 2 failure", err)
+	}
+	if !bytes.Equal(doc.Bytes(), before) {
+		t.Fatalf("failed batch changed document: %q", doc.Bytes())
+	}
+}
+
+func TestApplyRandomizedTOMLBatchMatchesSequential(t *testing.T) {
+	source := `# header
+title = "service" # comment
+enabled = true
+ratio = 1.00
+ports = [ 80, 443 ]
+labels = { env = "prod", tier = "web" }
+
+[server] # section
+host = 'api.local'
+port = 8080 # public
+nested = { a = 1, b = 2 }
+
+[server.tls]
+enabled = false
+min_version = "1.2"
+
+[[workers]]
+name = "alpha"
+threads = 2
+tags = ["a", "b"]
+
+[[workers]]
+name = "beta"
+threads = 4
+tags = ["c", "d"]
+
+[limits]
+max_body = 1024 # bytes
+retries = 3
+obsolete = "remove me"
+`
+	ops := []edit.Operation{
+		edit.Set(edit.Key("title"), "gateway"),
+		edit.Set(edit.Key("enabled"), false),
+		edit.Set(edit.Key("ratio"), tql.Number("1.5")),
+		edit.Set(edit.Key("ports").Index(1), 8443),
+		edit.Set(edit.Key("ports").Index(2), 8080),
+		edit.Set(edit.Key("labels", "env"), "stage"),
+		edit.Set(edit.Key("server", "host"), "worker.local"),
+		edit.Set(edit.Key("server", "port"), 9090),
+		edit.Set(edit.Key("server", "nested", "a"), 10),
+		edit.Set(edit.Key("server", "tls", "enabled"), true),
+		edit.Set(edit.Key("server", "tls", "min_version"), "1.3"),
+		edit.Set(edit.Key("workers").Index(0).Key("threads"), 6),
+		edit.Set(edit.Key("workers").Index(1).Key("threads"), 8),
+		edit.Set(edit.Key("workers").Index(0).Key("tags").Index(1), "z"),
+		edit.Set(edit.Key("limits", "max_body"), 2048),
+		edit.Set(edit.Key("limits", "retries"), 5),
+		edit.Del(edit.Key("limits", "obsolete")),
+		edit.Del(edit.Key("server", "nested", "b")),
+		edit.Del(edit.Key("title")),
+		edit.Del(edit.Key("ports").Index(0)),
+		edit.Del(edit.Key("workers").Index(0)),
+		edit.Del(edit.Key("limits")),
+		edit.Del(edit.Key("missing")),
+		edit.Set(edit.Key("title"), "service"),
+		edit.Set(edit.Key("new_root"), "x"),
+		edit.Set(edit.Key("server", "new_field"), 1),
+		edit.Set(edit.Key("workers").Index(0).Key("new_field"), true),
+		edit.Set(edit.Key("ports"), []any{443, 80, 443}),
+		edit.Set(edit.Key("labels"), map[string]any{"env": "prod"}),
+		edit.Set(edit.Key("title"), "final"),
+	}
+	rng := rand.New(rand.NewSource(20261220))
+	for iteration := range 300 {
+		count := 1 + rng.Intn(8)
+		patch := make(edit.Patch, count)
+		for i := range patch {
+			patch[i] = ops[rng.Intn(len(ops))]
+		}
+		batchDoc := document(t, source, "toml")
+		batchResult, batchErr := batchDoc.Apply(patch...)
+		seqDoc := document(t, source, "toml")
+		seqIndex := -1
+		var seqErr error
+		for i, op := range patch {
+			if _, err := seqDoc.Apply(op); err != nil {
+				seqIndex, seqErr = i, err
+				break
+			}
+		}
+		if seqErr != nil {
+			if batchErr == nil {
+				t.Fatalf("iteration %d: sequential failed at %d (%v) but batch succeeded: %s", iteration, seqIndex, seqErr, batchResult.Bytes)
+			}
+			if !bytes.Equal(batchDoc.Bytes(), []byte(source)) {
+				t.Fatalf("iteration %d: failed batch changed document: %q", iteration, batchDoc.Bytes())
+			}
+			if !strings.Contains(batchErr.Error(), fmt.Sprintf("operation %d ", seqIndex)) {
+				t.Fatalf("iteration %d: batch error %q does not report operation %d", iteration, batchErr, seqIndex)
+			}
+			continue
+		}
+		if batchErr != nil {
+			t.Fatalf("iteration %d: batch failed at %v but sequential succeeded: %s", iteration, batchErr, seqDoc.Bytes())
+		}
+		if string(batchResult.Bytes) != string(seqDoc.Bytes()) {
+			t.Fatalf("iteration %d: bytes differ\nbatch: %q\nseq:   %q\npatch: %#v", iteration, batchResult.Bytes, seqDoc.Bytes(), patch)
+		}
+		if !reflect.DeepEqual(batchDoc.Value(), seqDoc.Value()) {
+			t.Fatalf("iteration %d: values differ", iteration)
+		}
+		if _, err := tql.Parse(batchResult.Bytes, "toml"); err != nil {
+			t.Fatalf("iteration %d: batched TOML does not parse: %v\n%s", iteration, err, batchResult.Bytes)
+		}
+	}
 }

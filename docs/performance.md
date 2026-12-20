@@ -42,6 +42,12 @@ Insertions, separate statements, and separate loop iterations can also
 need sequential reparsing. For bulk updates, a single multi-target statement is
 usually less expensive than one assignment per loop iteration.
 
+`Document.Apply` uses the same approach for structured patches: consecutive
+independent replacements and object-member deletions share one parse and full
+semantic check. Overlapping paths, array-element deletions, creations, and
+overlapping format edits retain ordered sequential processing, so batched and
+sequential execution produce identical results.
+
 With bounded tree depth, target deduplication and overlap detection use sorting in
 `O(k log k)` for `k` targets. Independent replacements take approximately
 `O(n + k log k)` plus expression evaluation, where `n` is the document size.
